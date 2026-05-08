@@ -1,0 +1,222 @@
+services:
+  db:
+    container_name: "app_db"
+    image: postgres:16
+    restart: no
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -d $${POSTGRES_DB} -U $${POSTGRES_USER}" ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    ports:
+      - "${POSTGRES_PORT_HOST:-5437}:5432"
+    networks:
+      - main_network
+
+  redis:
+    container_name: "app_redis"
+    image: redis:7-alpine
+    restart: no
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    ports:
+      - "${REDIS_PORT_HOST:-6379}:6379"
+    networks:
+      - main_network
+
+  rabbitmq:
+    container_name: "app_rabbitmq"
+    image: rabbitmq:3.13-management-alpine
+    restart: no
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+    ports:
+      - "${RABBITMQ_PORT_HOST:-5672}:5672"
+      - "${RABBITMQ_MGMT_PORT_HOST:-15672}:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+      - ../rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ../rabbitmq/definitions.json:/etc/rabbitmq/definitions.json:ro
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    networks:
+      - main_network
+
+  minio:
+    container_name: "app_minio"
+    image: minio/minio:RELEASE.2025-01-20T14-49-07Z
+    restart: no
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    ports:
+      - "${MINIO_API_PORT_HOST:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT_HOST:-9001}:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - main_network
+
+  minio-init:
+    container_name: "app_minio_init"
+    image: minio/mc:RELEASE.2025-01-17T23-25-50Z
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MINIO_BUCKET: ${MINIO_BUCKET}
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 $${MINIO_ROOT_USER} $${MINIO_ROOT_PASSWORD};
+      mc mb --ignore-existing local/$${MINIO_BUCKET};
+      mc anonymous set none local/$${MINIO_BUCKET};
+      exit 0;
+      "
+    networks:
+      - main_network
+
+  nginx:
+    image: nginx:alpine
+    container_name: nginx
+    ports:
+      - "80:80"
+    volumes:
+      - ../nginx/nginx-local.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - reports
+    networks:
+      - main_network
+    restart: no
+
+  reports:
+    container_name: "app_reports"
+    build:
+      context: ../../backend/srv/reports
+      dockerfile: ../../../deployment/Dockerfile
+      target: development
+    restart: no
+    command: ["poetry", "run", "uvicorn", "reports.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+    env_file:
+      - .env
+    expose:
+      - "8000"
+    volumes:
+      - ../../backend/srv/reports:/app
+      - reports_venv:/app/.venv
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    networks:
+      - main_network
+
+  reports_worker:
+    container_name: "app_reports_worker"
+    build:
+      context: ../../backend/srv/reports
+      dockerfile: ../../../deployment/Dockerfile
+      target: development
+    restart: no
+    command: ["poetry", "run", "celery", "-A", "reports.celery_app", "worker", "--loglevel=info"]
+    env_file:
+      - .env
+    volumes:
+      - ../../backend/srv/reports:/app
+      - reports_venv:/app/.venv
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      reports:
+        condition: service_started
+    networks:
+      - main_network
+
+  reports_beat:
+    container_name: "app_reports_beat"
+    build:
+      context: ../../backend/srv/reports
+      dockerfile: ../../../deployment/Dockerfile
+      target: development
+    restart: no
+    command: ["poetry", "run", "celery", "-A", "reports.celery_app", "beat", "--loglevel=info"]
+    env_file:
+      - .env
+    volumes:
+      - ../../backend/srv/reports:/app
+      - reports_venv:/app/.venv
+    depends_on:
+      redis:
+        condition: service_healthy
+      reports_worker:
+        condition: service_started
+    networks:
+      - main_network
+
+  flower:
+    container_name: "app_flower"
+    image: mher/flower:2.0
+    restart: no
+    volumes:
+      - flower_data:/data
+    command:
+      - "celery"
+      - "--broker=redis://redis:6379/1"
+      - "--result-backend=redis://redis:6379/2"
+      - "flower"
+      - "--port=5555"
+      - "--persistent=True"
+      - "--db=/data/flower"
+      - "--state_save_interval=5000"
+
+    ports:
+      - "${FLOWER_PORT_HOST:-5555}:5555"
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - main_network
+
+
+networks:
+  main_network:
+    driver: bridge
+
+volumes:
+  reports_venv:
+  redis_data:
+  flower_data:
+  rabbitmq_data:
+  minio_data:
